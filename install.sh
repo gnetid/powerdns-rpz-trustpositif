@@ -50,6 +50,7 @@ info() { printf '%s[INFO]%s %s\n' "${C_INFO}" "${C_RST}" "$*"; }
 ok()   { printf '%s[ OK ]%s %s\n' "${C_OK}" "${C_RST}" "$*"; }
 warn() { printf '%s[WARN]%s %s\n' "${C_WARN}" "${C_RST}" "$*" >&2; }
 die()  { printf '%s[FAIL]%s %s\n' "${C_ERR}" "${C_RST}" "$*" >&2; exit 1; }
+trap 'die "Perintah gagal di baris ${LINENO}: ${BASH_COMMAND}"' ERR
 
 usage() {
     cat <<EOF
@@ -183,10 +184,13 @@ Pin-Priority: 600
 EOF
     apt-get update -qq
     local ver
-    ver="$(apt-cache madison pdns-recursor | awk -v s="${suite}" '$0 ~ s {print $3; exit}')"
+    # Catatan: hindari "awk ... exit" di pipeline (pipefail + SIGPIPE).
+    local madison
+    madison="$(apt-cache madison pdns-recursor)"
+    ver="$(gawk -v s="${suite}" '$0 ~ s && v == "" {v = $3} END {print v}' <<<"${madison}")"
     [[ -n "${ver}" ]] || die "Paket pdns-recursor tidak ditemukan di ${suite}."
     apt-get install -y -qq --allow-downgrades "pdns-recursor=${ver}" >/dev/null
-    ok "$(pdns_recursor --version 2>&1 | head -1)"
+    ok "$(pdns_recursor --version 2>&1 | sed -n 1p)"
 }
 
 # --- updater -------------------------------------------------------------------------
@@ -351,10 +355,12 @@ EOF
 EOF
 
     # Hapus jadwal updater lama (installer TrustPositif-To-RPZ-Binary) dari crontab root.
-    if crontab -l >/dev/null 2>&1 && crontab -l | grep -qE '/usr/local/bin/rpz( |$)|trustpositif_rpz_updater_'; then
+    local legacy='/usr/local/bin/rpz( |$)|trustpositif_rpz_updater_' current
+    current="$(crontab -l 2>/dev/null || true)"
+    if grep -qE "${legacy}" <<<"${current}"; then
         warn "Menghapus entri cron lama dari crontab root:"
-        crontab -l | grep -E '/usr/local/bin/rpz( |$)|trustpositif_rpz_updater_' >&2
-        crontab -l | grep -vE '/usr/local/bin/rpz( |$)|trustpositif_rpz_updater_' | crontab -
+        grep -E "${legacy}" <<<"${current}" >&2
+        { grep -vE "${legacy}" <<<"${current}" || true; } | crontab -
     fi
     ok "Jadwal update: setiap hari pukul 00:$(printf '%02d' "${CRON_MINUTE}") dan 12:$(printf '%02d' "${CRON_MINUTE}")."
 }
@@ -378,7 +384,7 @@ self_test() {
     local blocked target ans fail=0
     blocked="$(gawk '$1 !~ /^[*;@$]/ && $4 == "CNAME" {print $1; exit}' "${RPZ_DIR}/trustpositif.rpz")"
     target="$(gawk '$4 == "CNAME" {print $5; exit}' "${RPZ_DIR}/trustpositif.rpz")"
-    ans="$(dig @127.0.0.1 "${blocked}" A +time=5 +tries=2 +noall +answer | gawk '$4 == "CNAME" {print $5; exit}')"
+    ans="$(dig @127.0.0.1 "${blocked}" A +time=5 +tries=2 +noall +answer | gawk '$4 == "CNAME" && v == "" {v = $5} END {print v}')"
     if [[ "${ans}" == "${target}" ]]; then
         ok "Blokir: ${blocked} -> ${ans}"
     else
@@ -405,13 +411,15 @@ main() {
     local test_ok=1
     self_test || test_ok=0
 
-    local ip
-    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | gawk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}')"
+    local ip ips
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | gawk '{for (i = 1; i < NF; i++) if ($i == "src" && v == "") v = $(i + 1)} END {print v}')"
+    ips="$(ip -4 -o addr show scope global 2>/dev/null | gawk '{sub(/\/.*/, "", $4); printf "%s%s", (n++ ? ", " : ""), $4}')"
     echo
     ok "Instalasi selesai."
     cat <<EOF
 
-  DNS resolver   : ${ip:-<ip-server>}:53   (ACL: ${ALLOW_FROM})
+  DNS resolver   : port 53 di ${ips:-<ip-server>}
+  ACL klien      : ${ALLOW_FROM}
   Zona RPZ       : ${RPZ_DIR}/{whitelist,safesearch,trustpositif}.rpz
   Update manual  : ${UPDATER}
   Daftar lokal   : ${STATE_DIR}/whitelist.local, ${STATE_DIR}/blacklist.local

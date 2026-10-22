@@ -21,7 +21,7 @@ Uji banding pada mesin yang sama (12 core, 24 GB RAM) dengan daftar TrustPositif
 | Puncak RAM saat update (reload) | ±21,5 GB | **±13,5 GB** |
 | RAM setelah reload | ±20 GB | **±13 GB** |
 
-Updater di repo ini juga membuang subdomain yang induknya sudah ada di daftar (sudah tertutup `*.induk`), sehingga jumlah record turun ±18% lagi tanpa mengurangi cakupan blokir.
+Updater di repo ini juga membuang subdomain yang induknya sudah ada di daftar (sudah tertutup `*.induk`): 10,5 juta → 7,8 juta domain (±15,5 juta record), tanpa mengurangi cakupan blokir. Hasilnya PowerDNS hanya memakai **±4,6 GB RAM** setelah start.
 
 ## Kebutuhan
 
