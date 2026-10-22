@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# rpz-trustpositif-update
+#
+# Mengunduh daftar TrustPositif (KOMDIGI) + whitelist + Google SafeSearch,
+# menormalisasi & memvalidasi domain, membangun zona RPZ, memvalidasinya,
+# memasangnya secara atomik, lalu me-reload PowerDNS Recursor.
+#
+# Logika normalisasi & format RPZ diturunkan dari TrustPositif-To-RPZ-Binary
+# karya Harry Dertin Sutisna Alsyundawy (MIT License).
+# https://github.com/alsyundawy/TrustPositif-To-RPZ-Binary
+#
+# Exit code: 0 = semua zona diperbarui, 2 = sebagian zona dipertahankan
+#            (sumber gagal / di bawah ambang), 1 = error fatal.
+# ==============================================================================
+set -Eeuo pipefail
+umask 022
+export LC_ALL=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+CONFIG_FILE="${RPZ_CONFIG:-/etc/rpz-trustpositif/rpz-trustpositif.conf}"
+DO_RELOAD=1
+
+# --- default (ditimpa oleh file konfigurasi) ---------------------------------
+BLOCK_URLS=("https://trustpositif.komdigi.go.id/assets/db/domains_isp")
+WHITELIST_URLS=()
+ENABLE_SAFESEARCH=1
+SAFESEARCH_URL="https://www.google.com/supported_domains"
+SAFESEARCH_TARGET="forcesafesearch.google.com."
+BLOCK_TARGET="lamanlabuh.resolver.net.id."
+LOCAL_WHITELIST="/etc/rpz-trustpositif/whitelist.local"
+LOCAL_BLACKLIST="/etc/rpz-trustpositif/blacklist.local"
+OUTPUT_DIR="/etc/powerdns/rpz"
+RELOAD_CMD="rec_control --timeout=900 reload-lua-config"
+DEDUP_SUBDOMAINS=1
+STRIP_WWW=1
+RECORD_TTL=3600
+MIN_BLOCK_ENTRIES=100000
+MIN_SAFESEARCH_ENTRIES=50
+VALIDATE_ZONES=1
+LOG_FILE="/var/log/rpz-trustpositif.log"
+WORK_DIR="/var/tmp"
+DOWNLOAD_TIMEOUT=600
+
+ZONE_BLOCK="trustpositif"
+ZONE_WHITELIST="whitelist"
+ZONE_SAFESEARCH="safesearch"
+LOCK_FILE="/run/lock/rpz-trustpositif-update.lock"
+USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36"
+
+usage() {
+    cat <<EOF
+Penggunaan: $(basename "$0") [opsi]
+
+  --config FILE   Pakai file konfigurasi lain (default: ${CONFIG_FILE})
+  --no-reload     Jangan reload PowerDNS Recursor setelah zona dipasang
+  -h, --help      Tampilkan bantuan ini
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config) CONFIG_FILE="$2"; shift 2 ;;
+        --no-reload) DO_RELOAD=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'Opsi tidak dikenal: %s\n' "$1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+if [[ -f "${CONFIG_FILE}" ]]; then
+    # shellcheck source=/dev/null
+    . "${CONFIG_FILE}"
+fi
+
+# --- logging -----------------------------------------------------------------
+log() {
+    local level="$1"; shift
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S') [${level}] $*"
+    printf '%s\n' "${line}"
+    printf '%s\n' "${line}" >> "${LOG_FILE}" 2>/dev/null || true
+}
+die() { log ERROR "$*"; exit 1; }
+
+TMP=""
+# shellcheck disable=SC2329  # dipanggil lewat trap
+cleanup() { [[ -n "${TMP}" && -d "${TMP}" ]] && rm -rf -- "${TMP}"; return 0; }
+trap cleanup EXIT
+
+# --- pemeriksaan awal ----------------------------------------------------------
+[[ "${EUID}" -eq 0 ]] || die "Jalankan sebagai root."
+mkdir -p -- "$(dirname -- "${LOG_FILE}")" "${OUTPUT_DIR}"
+
+for dep in gawk sort flock install cmp; do
+    command -v "${dep}" >/dev/null 2>&1 || die "Dependency tidak ditemukan: ${dep}"
+done
+if command -v curl >/dev/null 2>&1; then
+    DOWNLOADER=curl
+elif command -v wget >/dev/null 2>&1; then
+    DOWNLOADER=wget
+else
+    die "Butuh curl atau wget."
+fi
+if [[ "${VALIDATE_ZONES}" == "1" ]] && ! command -v named-checkzone >/dev/null 2>&1; then
+    die "named-checkzone tidak ditemukan (apt install bind9-utils) atau set VALIDATE_ZONES=0."
+fi
+
+exec 200>"${LOCK_FILE}"
+flock -n 200 || die "Instance lain masih berjalan (${LOCK_FILE})."
+
+TMP="$(mktemp -d "${WORK_DIR%/}/rpz-trustpositif.XXXXXX")"
+SERIAL="$(date +%s)"
+log INFO "Mulai update RPZ (serial ${SERIAL})."
+
+# --- download ------------------------------------------------------------------
+# download URL TUJUAN -> 0 sukses / 1 gagal (file kosong dianggap gagal)
+download() {
+    local url="$1" dest="$2" rc=0
+    if [[ "${DOWNLOADER}" == "curl" ]]; then
+        curl --silent --show-error --fail --location --proto '=https' --tlsv1.2 \
+            --retry 3 --retry-delay 5 --connect-timeout 20 --max-time "${DOWNLOAD_TIMEOUT}" \
+            --user-agent "${USER_AGENT}" --output "${dest}" -- "${url}" 2>>"${TMP}/download.err" || rc=$?
+    else
+        wget --quiet --tries=3 --timeout=20 --read-timeout="${DOWNLOAD_TIMEOUT}" \
+            --user-agent="${USER_AGENT}" --output-document="${dest}" -- "${url}" 2>>"${TMP}/download.err" || rc=$?
+    fi
+    if [[ "${rc}" -ne 0 || ! -s "${dest}" ]]; then
+        log WARN "Gagal mengunduh: ${url} (rc=${rc})"
+        rm -f -- "${dest}"
+        return 1
+    fi
+    log INFO "OK  $(stat -c%s "${dest}") bytes  ${url}"
+}
+
+# download_group NAMA URL... -> menulis ${TMP}/NAMA.raw, membuat ${TMP}/NAMA.failed jika ada yang gagal
+download_group() {
+    local name="$1"; shift
+    local i=0 url pids=() parts=()
+    for url in "$@"; do
+        i=$((i + 1))
+        parts+=("${TMP}/${name}.${i}")
+        download "${url}" "${TMP}/${name}.${i}" &
+        pids+=("$!")
+    done
+    local p failed=0
+    for p in "${pids[@]}"; do wait "${p}" || failed=1; done
+    [[ "${failed}" -eq 1 ]] && : > "${TMP}/${name}.failed"
+    : > "${TMP}/${name}.raw"
+    local f
+    for f in "${parts[@]}"; do
+        [[ -f "${f}" ]] && cat -- "${f}" >> "${TMP}/${name}.raw"
+        rm -f -- "${f}"
+    done
+    return 0
+}
+
+log INFO "Mengunduh ${#BLOCK_URLS[@]} sumber blokir, ${#WHITELIST_URLS[@]} sumber whitelist..."
+download_group block "${BLOCK_URLS[@]}" &
+dl_pids=("$!")
+if [[ ${#WHITELIST_URLS[@]} -gt 0 ]]; then
+    download_group whitelist "${WHITELIST_URLS[@]}" &
+    dl_pids+=("$!")
+else
+    : > "${TMP}/whitelist.raw"
+fi
+if [[ "${ENABLE_SAFESEARCH}" == "1" ]]; then
+    download_group safesearch "${SAFESEARCH_URL}" &
+    dl_pids+=("$!")
+fi
+for p in "${dl_pids[@]}"; do wait "${p}" || true; done
+
+# --- normalisasi ---------------------------------------------------------------
+# Menerima format: domain polos, hosts file (0.0.0.0 domain), URL, *.domain.
+# Mengeluarkan domain lowercase yang valid secara sintaks (RFC 1034/1035).
+normalize() {
+    local strip_www="$1"; shift
+    gawk -v strip_www="${strip_www}" -v log_file="${TMP}/invalid.log" '
+        function valid_label(l) {
+            return length(l) >= 1 && length(l) <= 63 && l ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/
+        }
+        function valid_domain(d,   parts, n, i) {
+            if (length(d) < 3 || length(d) > 253) return 0
+            if (d ~ /^\.|\.$|\.\./) return 0
+            n = split(d, parts, ".")
+            if (n < 2) return 0
+            for (i = 1; i <= n; i++) if (!valid_label(parts[i])) return 0
+            if (length(parts[n]) < 2 || parts[n] ~ /^[0-9]+$/) return 0
+            return 1
+        }
+        {
+            line = tolower($0)
+            sub(/\r$/, "", line)
+            sub(/[[:space:]]*[#;].*$/, "", line)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            if (line == "") next
+            n = split(line, f, /[[:space:]]+/)
+            d = (n > 1 && f[1] ~ /^[0-9a-f:.]+$/) ? f[2] : f[1]
+            sub(/^[a-z]+:\/\//, "", d)
+            sub(/[\/:?].*$/, "", d)
+            sub(/^\*\./, "", d)
+            sub(/^\.+/, "", d)
+            sub(/\.+$/, "", d)
+            if (strip_www == "1") sub(/^www[0-9]*\./, "", d)
+            if (!valid_domain(d)) { if (d != "") print d >> log_file; next }
+            print d
+        }
+    ' "$@"
+}
+
+# Buang domain yang induknya juga ada di daftar (sudah tertutup oleh *.induk).
+# Label dibalik dengan pemisah "!" (lebih kecil dari semua karakter domain valid)
+# sehingga setiap induk tepat diikuti seluruh turunannya setelah di-sort.
+dedup_subdomains() {
+    gawk -F. '{ s = $NF; for (i = NF - 1; i >= 1; i--) s = s "!" $i; print s }' \
+        | sort -u -S 25% -T "${TMP}" \
+        | gawk '{ if (k != "" && index($0, k "!") == 1) next; k = $0; print }' \
+        | gawk -F'!' '{ s = $NF; for (i = NF - 1; i >= 1; i--) s = s "." $i; print s }' \
+        | sort -S 25% -T "${TMP}"
+}
+
+local_list() {
+    if [[ -f "$1" ]]; then cat -- "$1"; fi
+}
+
+log INFO "Normalisasi domain..."
+{ cat -- "${TMP}/block.raw"; local_list "${LOCAL_BLACKLIST}"; } \
+    | normalize "${STRIP_WWW}" | sort -u -S 25% -T "${TMP}" > "${TMP}/block.norm"
+rm -f -- "${TMP}/block.raw"
+{ cat -- "${TMP}/whitelist.raw"; local_list "${LOCAL_WHITELIST}"; } \
+    | normalize 0 | sort -u -T "${TMP}" > "${TMP}/whitelist.norm"
+if [[ "${ENABLE_SAFESEARCH}" == "1" ]]; then
+    normalize 0 "${TMP}/safesearch.raw" | sort -u > "${TMP}/safesearch.norm"
+fi
+
+count() { local n; n="$(wc -l < "$1")"; printf '%s' "${n//[[:space:]]/}"; }
+log INFO "Domain valid: blokir=$(count "${TMP}/block.norm") whitelist=$(count "${TMP}/whitelist.norm")$( [[ "${ENABLE_SAFESEARCH}" == "1" ]] && printf ' safesearch=%s' "$(count "${TMP}/safesearch.norm")")"
+if [[ -s "${TMP}/invalid.log" ]]; then
+    log INFO "Dilewati karena tidak valid: $(count "${TMP}/invalid.log") entri."
+fi
+
+if [[ "${DEDUP_SUBDOMAINS}" == "1" ]]; then
+    before="$(count "${TMP}/block.norm")"
+    dedup_subdomains < "${TMP}/block.norm" > "${TMP}/block.dedup"
+    mv -f -- "${TMP}/block.dedup" "${TMP}/block.norm"
+    log INFO "Dedup subdomain: ${before} -> $(count "${TMP}/block.norm") domain."
+fi
+
+# --- bangun zona -----------------------------------------------------------------
+# shellcheck disable=SC2016  # $TTL ditulis literal
+write_zone() {
+    local zone_name="$1" src="$2" dest="$3" target="$4"
+    {
+        printf '; RPZ zona %s - dibuat oleh rpz-trustpositif-update pada %s\n' "${zone_name}" "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf '$TTL 300\n'
+        printf '@ IN SOA localhost. hostmaster.localhost. ( %s 10800 120 604800 3600 )\n' "${SERIAL}"
+        printf '@ IN NS localhost.\n'
+        gawk -v t="${target}" -v ttl="${RECORD_TTL}" 'NF { print $1 " " ttl " IN CNAME " t; print "*." $1 " " ttl " IN CNAME " t }' "${src}"
+    } > "${dest}"
+}
+
+# install_zone LABEL ZONE NORM TARGET MIN FAILED_FLAG FILE
+STATUS=0
+install_zone() {
+    local label="$1" zone="$2" norm="$3" target="$4" min="$5" failed_flag="$6" final="$7"
+    local n stage="${TMP}/${zone}.zone"
+    n="$(count "${norm}")"
+
+    if [[ -s "${final}" ]]; then
+        if [[ -f "${failed_flag}" ]]; then
+            log WARN "${label}: ada sumber yang gagal diunduh, zona lama dipertahankan."
+            STATUS=2; return 0
+        fi
+        if [[ "${n}" -lt "${min}" ]]; then
+            log WARN "${label}: hanya ${n} entri (< ${min}), zona lama dipertahankan."
+            STATUS=2; return 0
+        fi
+    elif [[ -f "${failed_flag}" || "${n}" -lt "${min}" ]]; then
+        # Belum ada zona sebelumnya: pasang apa adanya agar recursor tetap bisa start.
+        log WARN "${label}: belum ada zona lama, dipasang walau tidak lengkap (${n} entri)."
+        STATUS=2
+    fi
+
+    write_zone "${zone}" "${norm}" "${stage}" "${target}"
+    if [[ "${VALIDATE_ZONES}" == "1" ]] && ! named-checkzone "${zone}" "${stage}" >>"${TMP}/checkzone.log" 2>&1; then
+        log ERROR "${label}: named-checkzone gagal, zona lama dipertahankan."
+        tail -5 "${TMP}/checkzone.log" | while IFS= read -r l; do log ERROR "  ${l}"; done
+        STATUS=2; return 0
+    fi
+
+    install -m 0644 -- "${stage}" "${final}.new"
+    mv -f -- "${final}.new" "${final}"
+    rm -f -- "${stage}"
+    log INFO "${label}: ${n} domain terpasang -> ${final}"
+    CHANGED=1
+}
+
+CHANGED=0
+log INFO "Membangun & memvalidasi zona RPZ..."
+install_zone "Whitelist" "${ZONE_WHITELIST}" "${TMP}/whitelist.norm" "rpz-passthru." 0 \
+    "${TMP}/whitelist.failed" "${OUTPUT_DIR}/whitelist.rpz"
+if [[ "${ENABLE_SAFESEARCH}" == "1" ]]; then
+    install_zone "SafeSearch" "${ZONE_SAFESEARCH}" "${TMP}/safesearch.norm" "${SAFESEARCH_TARGET}" "${MIN_SAFESEARCH_ENTRIES}" \
+        "${TMP}/safesearch.failed" "${OUTPUT_DIR}/safesearch.rpz"
+fi
+install_zone "TrustPositif" "${ZONE_BLOCK}" "${TMP}/block.norm" "${BLOCK_TARGET}" "${MIN_BLOCK_ENTRIES}" \
+    "${TMP}/block.failed" "${OUTPUT_DIR}/trustpositif.rpz"
+
+# --- reload ----------------------------------------------------------------------
+if [[ "${CHANGED}" -eq 1 && "${DO_RELOAD}" -eq 1 ]]; then
+    if systemctl is-active --quiet pdns-recursor 2>/dev/null; then
+        log INFO "Reload PowerDNS Recursor: ${RELOAD_CMD}"
+        # shellcheck disable=SC2086  # RELOAD_CMD sengaja dipecah menjadi argumen
+        if ${RELOAD_CMD} >>"${LOG_FILE}" 2>&1; then
+            log INFO "Reload berhasil."
+        else
+            log ERROR "Reload gagal. Cek: journalctl -u pdns-recursor"
+            exit 1
+        fi
+    else
+        log WARN "pdns-recursor tidak aktif, reload dilewati."
+    fi
+fi
+
+if [[ "${STATUS}" -eq 0 ]]; then
+    log INFO "Selesai: semua zona diperbarui."
+else
+    log WARN "Selesai dengan peringatan: sebagian zona dipertahankan (lihat log di atas)."
+fi
+exit "${STATUS}"
