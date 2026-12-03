@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# install.sh - PowerDNS Recursor + RPZ TrustPositif (KOMDIGI) untuk resolver ISP
+# install.sh - Resolver ISP dengan filter TrustPositif (KOMDIGI)
 #
-#   - Repo resmi PowerDNS (Recursor seri stabil, default 5.4)
-#   - Zona RPZ: whitelist (passthru) -> Google SafeSearch -> TrustPositif
+#   Mode rpz (default):
+#     - PowerDNS Recursor + zona RPZ: whitelist -> Google SafeSearch -> TrustPositif
+#   Mode dnsdist (--mode dnsdist):
+#     - dnsdist di port 53 mencocokkan daftar dari file CDB (dibaca dari disk,
+#       tidak dimuat ke RAM), lalu meneruskan sisanya ke PowerDNS Recursor
+#       di 127.0.0.1:5300 tanpa RPZ. Jauh lebih hemat RAM.
+#   - Repo resmi PowerDNS (Recursor seri stabil, default 5.4; dnsdist 2.0)
 #   - Updater otomatis tiap 12 jam via /etc/cron.d
 #   - Dashboard web bawaan PowerDNS (opsional)
 #
@@ -23,9 +28,16 @@ INSTALL_CONF="${STATE_DIR}/install.conf"
 UPDATER="/usr/local/sbin/rpz-trustpositif-update"
 RPZ_DIR="/etc/powerdns/rpz"
 REC_CONF="/etc/powerdns/recursor.conf"
+CDB_DIR="/var/lib/rpz-trustpositif"
+DNSDIST_CONF="/etc/dnsdist/dnsdist.conf"
+DNSDIST_TARGETS="/etc/dnsdist/rpz-trustpositif-targets.lua"
+CONSOLE_KEY_FILE="${STATE_DIR}/dnsdist-console.key"
+BACKEND_PORT=5300
 
 # --- default opsi -------------------------------------------------------------
+MODE="rpz"
 PDNS_SERIES="54"
+DNSDIST_SERIES="20"
 ALLOW_FROM="127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
 LISTEN="0.0.0.0,::"
 THREADS=""
@@ -56,6 +68,8 @@ usage() {
     cat <<EOF
 Penggunaan: install.sh [opsi]
 
+  --mode rpz|dnsdist         rpz     = PowerDNS Recursor + RPZ (default)
+                             dnsdist = dnsdist + file CDB di depan Recursor (hemat RAM)
   --allow CIDR,...           Jaringan yang boleh memakai DNS (default: privat + CGNAT)
                              Tambahkan prefix IP publik pelanggan di sini.
   --listen ADDR,...          Alamat listen (default: 0.0.0.0,::)
@@ -64,16 +78,19 @@ Penggunaan: install.sh [opsi]
   --dashboard-allow CIDR,... Jaringan yang boleh membuka dashboard (default: privat)
   --no-dashboard             Nonaktifkan dashboard web
   --pdns-series NN           Seri PowerDNS Recursor dari repo resmi (default: 54 = 5.4.x)
+  --dnsdist-series NN        Seri dnsdist dari repo resmi (default: 20 = 2.0.x)
   --force                    Lewati pemeriksaan RAM minimum
   -h, --help                 Tampilkan bantuan ini
 
 Contoh:
   bash install.sh --allow 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,203.0.113.0/24
+  bash install.sh --mode dnsdist
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --mode) MODE="$2"; shift 2 ;;
         --allow) ALLOW_FROM="$2"; shift 2 ;;
         --listen) LISTEN="$2"; shift 2 ;;
         --threads) THREADS="$2"; shift 2 ;;
@@ -81,11 +98,14 @@ while [[ $# -gt 0 ]]; do
         --dashboard-allow) DASHBOARD_ALLOW="$2"; shift 2 ;;
         --no-dashboard) DASHBOARD=0; shift ;;
         --pdns-series) PDNS_SERIES="$2"; shift 2 ;;
+        --dnsdist-series) DNSDIST_SERIES="$2"; shift 2 ;;
         --force) FORCE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "Opsi tidak dikenal: $1" ;;
     esac
 done
+
+[[ "${MODE}" == "rpz" || "${MODE}" == "dnsdist" ]] || die "Mode tidak dikenal: ${MODE} (pilih rpz atau dnsdist)."
 
 # --- pemeriksaan sistem ----------------------------------------------------------
 [[ "${EUID}" -eq 0 ]] || die "Jalankan sebagai root (sudo bash install.sh)."
@@ -100,8 +120,17 @@ esac
 CODENAME="${VERSION_CODENAME}"
 ok "OS: ${PRETTY_NAME}"
 
+ok "Mode: ${MODE}"
 MEM_GB=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
-if [[ "${MEM_GB}" -lt 7 && "${FORCE}" -ne 1 ]]; then
+if [[ "${MODE}" == "dnsdist" ]]; then
+    if [[ "${MEM_GB}" -lt 2 && "${FORCE}" -ne 1 ]]; then
+        die "RAM ${MEM_GB} GB terlalu kecil. Mode dnsdist butuh minimal 2 GB. Pakai --force untuk mengabaikan."
+    elif [[ "${MEM_GB}" -lt 4 ]]; then
+        warn "RAM ${MEM_GB} GB. Disarankan >= 4 GB."
+    else
+        ok "RAM ${MEM_GB} GB"
+    fi
+elif [[ "${MEM_GB}" -lt 7 && "${FORCE}" -ne 1 ]]; then
     die "RAM ${MEM_GB} GB terlalu kecil. Daftar TrustPositif penuh butuh ~7 GB (puncak ~14 GB saat reload). Pakai --force untuk mengabaikan."
 elif [[ "${MEM_GB}" -lt 15 ]]; then
     warn "RAM ${MEM_GB} GB. Disarankan >= 16 GB (puncak pemakaian saat reload ~14 GB)."
@@ -132,7 +161,7 @@ fetch() {
 
 # --- port 53 -----------------------------------------------------------------------
 port53_others() {
-    ss -H -tulpn 'sport = :53' 2>/dev/null | grep -v '"pdns_recursor"' || true
+    ss -H -tulpn 'sport = :53' 2>/dev/null | grep -vE '"(pdns_recursor|dnsdist)"' || true
 }
 handle_port53() {
     local users
@@ -162,7 +191,8 @@ handle_port53() {
 install_packages() {
     info "Memasang paket pendukung..."
     apt-get update -qq
-    apt-get install -y -qq curl ca-certificates gawk cron logrotate bind9-utils bind9-dnsutils iproute2 >/dev/null
+    apt-get install -y -qq curl ca-certificates gawk cron logrotate bind9-utils bind9-dnsutils iproute2 openssl >/dev/null
+    [[ "${MODE}" == "dnsdist" ]] && apt-get install -y -qq tinycdb >/dev/null
 
     info "Menambahkan repo resmi PowerDNS Recursor ${PDNS_SERIES:0:1}.${PDNS_SERIES:1} (${CODENAME})..."
     local suite="${CODENAME}-rec-${PDNS_SERIES}"
@@ -191,6 +221,39 @@ EOF
     [[ -n "${ver}" ]] || die "Paket pdns-recursor tidak ditemukan di ${suite}."
     apt-get install -y -qq --allow-downgrades "pdns-recursor=${ver}" >/dev/null
     ok "$(pdns_recursor --version 2>&1 | sed -n 1p)"
+
+    [[ "${MODE}" == "dnsdist" ]] && install_dnsdist_package
+    return 0
+}
+
+install_dnsdist_package() {
+    info "Menambahkan repo resmi dnsdist ${DNSDIST_SERIES:0:1}.${DNSDIST_SERIES:1} (${CODENAME})..."
+    local suite="${CODENAME}-dnsdist-${DNSDIST_SERIES}"
+    curl -fsS -o /dev/null "https://repo.powerdns.com/${REPO_OS}/dists/${suite}/Release" \
+        || die "Repo dnsdist ${suite} tidak tersedia."
+    cat > /etc/apt/sources.list.d/dnsdist.sources <<EOF
+Types: deb
+URIs: http://repo.powerdns.com/${REPO_OS}
+Suites: ${suite}
+Components: main
+Signed-By: /etc/apt/keyrings/powerdns-rec.asc
+EOF
+    cat > /etc/apt/preferences.d/dnsdist <<EOF
+Package: dnsdist*
+Pin: origin repo.powerdns.com
+Pin-Priority: 600
+EOF
+    apt-get update -qq
+    local madison ver
+    madison="$(apt-cache madison dnsdist)"
+    ver="$(gawk -v s="${suite}" '$0 ~ s && v == "" {v = $3} END {print v}' <<<"${madison}")"
+    [[ -n "${ver}" ]] || die "Paket dnsdist tidak ditemukan di ${suite}."
+    # Jangan biarkan dnsdist start dengan konfigurasi bawaan sebelum dikonfigurasi.
+    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 0755 /usr/sbin/policy-rc.d
+    apt-get install -y -qq --allow-downgrades "dnsdist=${ver}" >/dev/null || { rm -f /usr/sbin/policy-rc.d; die "Gagal memasang dnsdist."; }
+    rm -f /usr/sbin/policy-rc.d
+    dnsdist --version 2>&1 | grep -q 'cdb' || die "Paket dnsdist ini tidak mendukung CDB."
+    ok "$(dnsdist --version 2>&1 | sed -n 1p)"
 }
 
 # --- updater -------------------------------------------------------------------------
@@ -224,13 +287,23 @@ EOF
 }
 
 generate_zones() {
-    info "Mengunduh & membangun zona RPZ pertama kali (beberapa menit)..."
+    if [[ "${MODE}" == "dnsdist" ]]; then
+        info "Mengunduh & membangun file CDB pertama kali (beberapa menit)..."
+    else
+        info "Mengunduh & membangun zona RPZ pertama kali (beberapa menit)..."
+    fi
     local rc=0
-    "${UPDATER}" --no-reload || rc=$?
+    MODE="${MODE}" "${UPDATER}" --no-reload || rc=$?
     [[ "${rc}" -eq 1 ]] && die "Updater gagal. Lihat /var/log/rpz-trustpositif.log"
-    [[ "${rc}" -eq 2 ]] && warn "Sebagian sumber gagal; zona dipasang seadanya. Akan dilengkapi pada update berikutnya."
-    [[ -s "${RPZ_DIR}/trustpositif.rpz" ]] || die "Zona ${RPZ_DIR}/trustpositif.rpz tidak terbentuk."
-    ok "Zona RPZ siap di ${RPZ_DIR}"
+    [[ "${rc}" -eq 2 ]] && warn "Sebagian sumber gagal; daftar dipasang seadanya. Akan dilengkapi pada update berikutnya."
+    if [[ "${MODE}" == "dnsdist" ]]; then
+        [[ -s "${CDB_DIR}/trustpositif.cdb" ]] || die "File ${CDB_DIR}/trustpositif.cdb tidak terbentuk."
+        [[ -s "${DNSDIST_TARGETS}" ]] || die "File ${DNSDIST_TARGETS} tidak terbentuk."
+        ok "File CDB siap di ${CDB_DIR}"
+    else
+        [[ -s "${RPZ_DIR}/trustpositif.rpz" ]] || die "Zona ${RPZ_DIR}/trustpositif.rpz tidak terbentuk."
+        ok "Zona RPZ siap di ${RPZ_DIR}"
+    fi
 }
 
 # --- konfigurasi recursor ------------------------------------------------------------
@@ -245,8 +318,10 @@ yaml_list() {
 configure_recursor() {
     info "Menulis ${REC_CONF}..."
     local records hint
-    records="$(wc -l < "${RPZ_DIR}/trustpositif.rpz")"
-    hint=$(( records * 12 / 10 ))
+    if [[ "${MODE}" == "rpz" ]]; then
+        records="$(wc -l < "${RPZ_DIR}/trustpositif.rpz")"
+        hint=$(( records * 12 / 10 ))
+    fi
 
     local backup=""
     if [[ -f "${REC_CONF}" ]]; then
@@ -266,6 +341,19 @@ recursor:
   include_dir: /etc/powerdns/recursor.d
   threads: ${THREADS}
   version_string: "not available"
+EOF
+        if [[ "${MODE}" == "dnsdist" ]]; then
+            cat <<EOF
+# Mode dnsdist: Recursor hanya melayani dnsdist lewat localhost, tanpa RPZ.
+incoming:
+  listen:
+    - 127.0.0.1
+  port: ${BACKEND_PORT}
+  allow_from:
+    - 127.0.0.0/8
+EOF
+        else
+        cat <<EOF
   # Urutan penting: zona pertama yang cocok menang.
   rpzs:
     - name: ${RPZ_DIR}/whitelist.rpz
@@ -287,6 +375,7 @@ $(yaml_list "${LISTEN}")
   allow_from:
 $(yaml_list "${ALLOW_FROM}")
 EOF
+        fi
         if [[ "${DASHBOARD}" -eq 1 ]]; then
             cat <<EOF
 webservice:
@@ -323,13 +412,155 @@ EOF
 }
 
 start_recursor() {
-    info "Menjalankan ulang pdns-recursor (memuat zona RPZ, ~1 menit; DNS tidak menjawab selama proses ini)..."
+    if [[ "${MODE}" == "dnsdist" ]]; then
+        info "Menjalankan ulang pdns-recursor (backend 127.0.0.1:${BACKEND_PORT})..."
+    else
+        info "Menjalankan ulang pdns-recursor (memuat zona RPZ, ~1 menit; DNS tidak menjawab selama proses ini)..."
+    fi
     systemctl enable pdns-recursor >/dev/null 2>&1
     systemctl restart pdns-recursor || {
         journalctl -u pdns-recursor -n 30 --no-pager >&2
         die "pdns-recursor gagal start."
     }
     ok "pdns-recursor aktif."
+}
+
+# --- dnsdist (mode dnsdist) -----------------------------------------------------------
+# lua_listen -> baris setLocal/addLocal: beberapa socket per alamat (reusePort)
+# supaya beban UDP terbagi ke semua core.
+lua_listen() {
+    local IFS=',' item addr first=1 i n="${THREADS}"
+    (( n > 8 )) && n=8
+    for item in ${LISTEN}; do
+        item="${item//[[:space:]]/}"
+        [[ -z "${item}" ]] && continue
+        if [[ "${item}" == *:* ]]; then addr="[${item}]:53"; else addr="${item}:53"; fi
+        for (( i = 0; i < n; i++ )); do
+            if [[ "${first}" -eq 1 ]]; then
+                printf 'setLocal("%s", {reusePort = true})\n' "${addr}"; first=0
+            else
+                printf 'addLocal("%s", {reusePort = true})\n' "${addr}"
+            fi
+        done
+    done
+}
+
+lua_acl() {
+    local IFS=',' item out=""
+    for item in ${ALLOW_FROM}; do
+        item="${item//[[:space:]]/}"
+        [[ -n "${item}" ]] && out+="${out:+, }\"${item}\""
+    done
+    printf '{%s}' "${out}"
+}
+
+configure_dnsdist() {
+    info "Menulis ${DNSDIST_CONF}..."
+    install -d -m 0755 /etc/dnsdist
+    if [[ ! -s "${CONSOLE_KEY_FILE}" ]]; then
+        ( umask 077; openssl rand -base64 32 > "${CONSOLE_KEY_FILE}" )
+    fi
+    local key ss_rules=""
+    key="$(tr -d '[:space:]' < "${CONSOLE_KEY_FILE}")"
+    if [[ -s "${CDB_DIR}/safesearch.cdb" ]]; then
+        ss_rules="$(cat <<'EOF'
+-- 2. Google SafeSearch: hanya google.<tld> dan www.google.<tld> (cocok persis)
+local ss = newCDBKVStore(CDB_DIR .. "/safesearch.cdb", REFRESH)
+addAction(AllRule(), KeyValueStoreLookupAction(ss, KeyValueLookupKeyQName(false), "tp_ss"))
+spoofRules("tp_ss", TP_SAFESEARCH_IPS, TP_SAFESEARCH_CNAME)
+EOF
+)"
+    fi
+
+    local backup="" tmp
+    if [[ -f "${DNSDIST_CONF}" ]]; then
+        backup="${DNSDIST_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
+        cp -a "${DNSDIST_CONF}" "${backup}"
+    fi
+    tmp="$(mktemp)"
+    cat > "${tmp}" <<EOF
+-- Dibuat oleh powerdns-rpz-trustpositif/install.sh - $(date '+%Y-%m-%d %H:%M:%S')
+-- Ubah opsi dengan menjalankan ulang install.sh (opsi tersimpan di ${INSTALL_CONF}).
+--
+-- Alur: klien -> dnsdist :53 -> (whitelist | SafeSearch | TrustPositif dari CDB)
+--       -> sisanya diteruskan ke pdns-recursor 127.0.0.1:${BACKEND_PORT}
+-- File CDB diperbarui oleh ${UPDATER}; dnsdist membuka ulang
+-- otomatis saat file berubah (dicek tiap REFRESH detik), tanpa restart.
+
+$(lua_listen)
+setACL($(lua_acl))
+
+newServer({address = "127.0.0.1:${BACKEND_PORT}", name = "recursor", sockets = ${THREADS}})
+getPool(""):setCache(newPacketCache(500000, {maxTTL = 86400, staleTTL = 60, temporaryFailureTTL = 60}))
+
+controlSocket("127.0.0.1:5199")
+setKey("${key}")
+
+CDB_DIR = "${CDB_DIR}"
+REFRESH = 30
+dofile("${DNSDIST_TARGETS}")
+
+-- Jawaban blokir: A/AAAA langsung berisi IP target, tipe lain dijawab CNAME
+-- (setara perilaku RPZ). Catatan: tag selalu terpasang, kosong bila tidak
+-- ketemu, jadi harus dicocokkan dengan nilai "1".
+function spoofRules(tag, ips, cname)
+    local hit = TagRule(tag, "1")
+    if #ips > 0 then
+        addAction(AndRule({hit, OrRule({QTypeRule(DNSQType.A), QTypeRule(DNSQType.AAAA)})}),
+            SpoofAction(ips, {ttl = TP_TTL}))
+    end
+    addAction(hit, SpoofCNAMEAction(cname, {ttl = TP_TTL}))
+end
+
+-- Urutan penting: aturan pertama yang cocok menang.
+-- 1. Whitelist: domain + semua subdomain lolos tanpa filter
+local wl = newCDBKVStore(CDB_DIR .. "/whitelist.cdb", REFRESH)
+addAction(KeyValueStoreLookupRule(wl, KeyValueLookupKeySuffix(2, false)), AllowAction())
+
+${ss_rules}
+
+-- 3. TrustPositif: domain + semua subdomain diarahkan ke Laman Labuh
+local tp = newCDBKVStore(CDB_DIR .. "/trustpositif.cdb", REFRESH)
+addAction(AllRule(), KeyValueStoreLookupAction(tp, KeyValueLookupKeySuffix(2, false), "tp_block"))
+spoofRules("tp_block", TP_BLOCK_IPS, TP_BLOCK_CNAME)
+EOF
+    install -m 0640 -o root -g _dnsdist "${tmp}" "${DNSDIST_CONF}"
+    rm -f "${tmp}"
+    local check
+    if ! check="$(dnsdist --check-config -C "${DNSDIST_CONF}" 2>&1)"; then
+        printf '%s\n' "${check}" >&2
+        if [[ -n "${backup}" ]]; then
+            cp -a "${backup}" "${DNSDIST_CONF}"
+            die "Konfigurasi dnsdist tidak valid; konfigurasi lama dipulihkan."
+        fi
+        die "Konfigurasi dnsdist tidak valid."
+    fi
+    ok "Konfigurasi dnsdist valid."
+
+    install -d -m 0755 /etc/systemd/system/dnsdist.service.d
+    cat > /etc/systemd/system/dnsdist.service.d/rpz-trustpositif.conf <<EOF
+[Service]
+LimitNOFILE=131072
+EOF
+    systemctl daemon-reload
+}
+
+start_dnsdist() {
+    info "Menjalankan dnsdist di port 53..."
+    systemctl enable dnsdist >/dev/null 2>&1
+    systemctl restart dnsdist || {
+        journalctl -u dnsdist -n 30 --no-pager >&2
+        die "dnsdist gagal start."
+    }
+    ok "dnsdist aktif."
+}
+
+# Kembali ke mode rpz dari mode dnsdist: matikan dnsdist agar port 53 bebas.
+stop_dnsdist_if_any() {
+    if systemctl is-active --quiet dnsdist 2>/dev/null || systemctl is-enabled --quiet dnsdist 2>/dev/null; then
+        warn "Mode rpz: menghentikan & menonaktifkan dnsdist."
+        systemctl disable --now dnsdist >/dev/null 2>&1 || true
+    fi
 }
 
 # --- cron & logrotate -------------------------------------------------------------------
@@ -366,9 +597,12 @@ EOF
 }
 
 save_options() {
+    install -d -m 0755 "${STATE_DIR}"
     cat > "${INSTALL_CONF}" <<EOF
 # Opsi install.sh terakhir (dipakai ulang saat install.sh dijalankan lagi).
+MODE="${MODE}"
 PDNS_SERIES="${PDNS_SERIES}"
+DNSDIST_SERIES="${DNSDIST_SERIES}"
 ALLOW_FROM="${ALLOW_FROM}"
 LISTEN="${LISTEN}"
 THREADS="${THREADS}"
@@ -382,6 +616,16 @@ EOF
 self_test() {
     info "Uji fungsi..."
     local blocked target ans fail=0
+    if [[ "${MODE}" == "dnsdist" ]]; then
+        blocked="$(head -1 "${CDB_DIR}/sample.txt" 2>/dev/null || true)"
+        ans="$(dig @127.0.0.1 "test-$$.${blocked}" A +time=5 +tries=2 +noall +answer | gawk '$4 == "A" || $4 == "CNAME" {print $5}')"
+        if [[ -n "${ans}" ]] && { grep -qF "\"$(head -1 <<<"${ans}")\"" "${DNSDIST_TARGETS}" \
+                || grep -qxF "$(head -1 <<<"${ans}")" <(gawk -F'"' '/CNAME/ {print $2}' "${DNSDIST_TARGETS}"); }; then
+            ok "Blokir: test-$$.${blocked} -> $(head -1 <<<"${ans}")"
+        else
+            warn "Blokir: test-$$.${blocked} tidak diarahkan ke Laman Labuh (jawaban: ${ans:-kosong})"; fail=1
+        fi
+    else
     blocked="$(gawk '$1 !~ /^[*;@$]/ && $4 == "CNAME" {print $1; exit}' "${RPZ_DIR}/trustpositif.rpz")"
     target="$(gawk '$4 == "CNAME" {print $5; exit}' "${RPZ_DIR}/trustpositif.rpz")"
     ans="$(dig @127.0.0.1 "${blocked}" A +time=5 +tries=2 +noall +answer | gawk '$4 == "CNAME" && v == "" {v = $5} END {print v}')"
@@ -389,6 +633,7 @@ self_test() {
         ok "Blokir: ${blocked} -> ${ans}"
     else
         warn "Blokir: ${blocked} tidak diarahkan ke ${target} (jawaban: ${ans:-kosong})"; fail=1
+    fi
     fi
     ans="$(dig @127.0.0.1 debian.org A +short +time=5 +tries=2 | tail -1)"
     if [[ -n "${ans}" ]]; then
@@ -400,13 +645,28 @@ self_test() {
 }
 
 main() {
-    handle_port53
-    install_packages
-    install_updater
-    generate_zones
-    configure_recursor
-    save_options
-    start_recursor
+    if [[ "${MODE}" == "dnsdist" ]]; then
+        handle_port53
+        install_packages
+        install_updater
+        save_options
+        # Recursor dipindah ke 127.0.0.1:${BACKEND_PORT} dulu (start cepat, tanpa RPZ),
+        # supaya updater bisa me-resolve IP Laman Labuh lewat Recursor ini.
+        configure_recursor
+        start_recursor
+        generate_zones
+        configure_dnsdist
+        start_dnsdist
+    else
+        stop_dnsdist_if_any
+        handle_port53
+        install_packages
+        install_updater
+        generate_zones
+        configure_recursor
+        save_options
+        start_recursor
+    fi
     install_schedule
     local test_ok=1
     self_test || test_ok=0
@@ -416,11 +676,25 @@ main() {
     ips="$(ip -4 -o addr show scope global 2>/dev/null | gawk '{sub(/\/.*/, "", $4); printf "%s%s", (n++ ? ", " : ""), $4}')"
     echo
     ok "Instalasi selesai."
-    cat <<EOF
+    if [[ "${MODE}" == "dnsdist" ]]; then
+        cat <<EOF
 
+  Mode           : dnsdist (port 53) -> pdns-recursor 127.0.0.1:${BACKEND_PORT}
+  DNS resolver   : port 53 di ${ips:-<ip-server>}
+  ACL klien      : ${ALLOW_FROM}
+  File CDB       : ${CDB_DIR}/{whitelist,safesearch,trustpositif}.cdb
+  Konsol dnsdist : dnsdist -c   (mis. showServers(), topQueries(20), dumpStats())
+EOF
+    else
+        cat <<EOF
+
+  Mode           : rpz
   DNS resolver   : port 53 di ${ips:-<ip-server>}
   ACL klien      : ${ALLOW_FROM}
   Zona RPZ       : ${RPZ_DIR}/{whitelist,safesearch,trustpositif}.rpz
+EOF
+    fi
+    cat <<EOF
   Update manual  : ${UPDATER}
   Daftar lokal   : ${STATE_DIR}/whitelist.local, ${STATE_DIR}/blacklist.local
   Log update     : /var/log/rpz-trustpositif.log
