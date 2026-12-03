@@ -3,8 +3,11 @@
 # rpz-trustpositif-update
 #
 # Mengunduh daftar TrustPositif (KOMDIGI) + whitelist + Google SafeSearch,
-# menormalisasi & memvalidasi domain, membangun zona RPZ, memvalidasinya,
-# memasangnya secara atomik, lalu me-reload PowerDNS Recursor.
+# menormalisasi & memvalidasi domain, lalu:
+#   mode rpz     : membangun zona RPZ, memvalidasi, memasang atomik, reload Recursor
+#   mode dnsdist : membangun file CDB, memvalidasi, memasang atomik (dnsdist
+#                  membuka ulang sendiri, tanpa reload / lonjakan RAM)
+# Mode dibaca dari /etc/rpz-trustpositif/install.conf (MODE=...), default rpz.
 #
 # Logika normalisasi & format RPZ diturunkan dari TrustPositif-To-RPZ-Binary
 # karya Harry Dertin Sutisna Alsyundawy (MIT License).
@@ -30,6 +33,10 @@ SAFESEARCH_TARGET="forcesafesearch.google.com."
 BLOCK_TARGET="lamanlabuh.resolver.net.id."
 LOCAL_WHITELIST="/etc/rpz-trustpositif/whitelist.local"
 LOCAL_BLACKLIST="/etc/rpz-trustpositif/blacklist.local"
+# Akhiran registri yang tidak boleh masuk whitelist: whitelist berlaku untuk
+# semua subdomain, jadi "co.id" di whitelist meloloskan SEMUA domain .co.id.
+WHITELIST_IGNORE="co.id net.id or.id ac.id sch.id go.id mil.id web.id my.id biz.id desa.id ponpes.id id
+com net org co.uk com.au com.sg com.my co.jp"
 OUTPUT_DIR="/etc/powerdns/rpz"
 RELOAD_CMD="rec_control --timeout=900 reload-lua-config"
 DEDUP_SUBDOMAINS=1
@@ -41,6 +48,11 @@ VALIDATE_ZONES=1
 LOG_FILE="/var/log/rpz-trustpositif.log"
 WORK_DIR="/var/tmp"
 DOWNLOAD_TIMEOUT=600
+
+# Mode dnsdist
+CDB_DIR="/var/lib/rpz-trustpositif"
+DNSDIST_TARGETS="/etc/dnsdist/rpz-trustpositif-targets.lua"
+TARGET_RESOLVER="127.0.0.1 -p 5300"
 
 ZONE_BLOCK="trustpositif"
 ZONE_WHITELIST="whitelist"
@@ -72,6 +84,14 @@ if [[ -f "${CONFIG_FILE}" ]]; then
     . "${CONFIG_FILE}"
 fi
 
+# Mode instalasi (rpz | dnsdist), ditulis oleh install.sh.
+if [[ -z "${MODE:-}" ]]; then
+    MODE="$(gawk -F= '$1 == "MODE" { gsub(/["[:space:]]/, "", $2); v = $2 } END { print v }' \
+        /etc/rpz-trustpositif/install.conf 2>/dev/null || true)"
+fi
+MODE="${MODE:-rpz}"
+[[ "${MODE}" == "rpz" || "${MODE}" == "dnsdist" ]] || { printf 'MODE tidak dikenal: %s\n' "${MODE}" >&2; exit 1; }
+
 # --- logging -----------------------------------------------------------------
 log() {
     local level="$1"; shift
@@ -101,8 +121,12 @@ elif command -v wget >/dev/null 2>&1; then
 else
     die "Butuh curl atau wget."
 fi
-if [[ "${VALIDATE_ZONES}" == "1" ]] && ! command -v named-checkzone >/dev/null 2>&1; then
+if [[ "${MODE}" == "rpz" && "${VALIDATE_ZONES}" == "1" ]] && ! command -v named-checkzone >/dev/null 2>&1; then
     die "named-checkzone tidak ditemukan (apt install bind9-utils) atau set VALIDATE_ZONES=0."
+fi
+if [[ "${MODE}" == "dnsdist" ]]; then
+    command -v cdb >/dev/null 2>&1 || die "Perintah cdb tidak ditemukan (apt install tinycdb)."
+    mkdir -p -- "${CDB_DIR}"
 fi
 
 exec 200>"${LOCK_FILE}"
@@ -110,7 +134,7 @@ flock -n 200 || die "Instance lain masih berjalan (${LOCK_FILE})."
 
 TMP="$(mktemp -d "${WORK_DIR%/}/rpz-trustpositif.XXXXXX")"
 SERIAL="$(date +%s)"
-log INFO "Mulai update RPZ (serial ${SERIAL})."
+log INFO "Mulai update (mode ${MODE}, serial ${SERIAL})."
 
 # --- download ------------------------------------------------------------------
 # download URL TUJUAN -> 0 sukses / 1 gagal (file kosong dianggap gagal)
@@ -227,7 +251,14 @@ log INFO "Normalisasi domain..."
     | normalize "${STRIP_WWW}" | sort -u -S 25% -T "${TMP}" > "${TMP}/block.norm"
 rm -f -- "${TMP}/block.raw"
 { cat -- "${TMP}/whitelist.raw"; local_list "${LOCAL_WHITELIST}"; } \
-    | normalize 0 | sort -u -T "${TMP}" > "${TMP}/whitelist.norm"
+    | normalize 0 | sort -u -T "${TMP}" \
+    | gawk -v ign="${WHITELIST_IGNORE}" -v log_file="${TMP}/wl-ignored.log" '
+        BEGIN { n = split(ign, a, /[[:space:]]+/); for (i = 1; i <= n; i++) if (a[i] != "") skip[a[i]] = 1 }
+        ($1 in skip) { print $1 >> log_file; next }
+        { print }' > "${TMP}/whitelist.norm"
+if [[ -s "${TMP}/wl-ignored.log" ]]; then
+    log WARN "Whitelist: entri akhiran registri diabaikan: $(tr '\n' ' ' < "${TMP}/wl-ignored.log")"
+fi
 if [[ "${ENABLE_SAFESEARCH}" == "1" ]]; then
     normalize 0 "${TMP}/safesearch.raw" | sort -u > "${TMP}/safesearch.norm"
 fi
@@ -293,6 +324,135 @@ install_zone() {
     log INFO "${label}: ${n} domain terpasang -> ${final}"
     CHANGED=1
 }
+
+# --- mode dnsdist: file CDB --------------------------------------------------------
+# Kunci = nama domain lowercase tanpa titik akhir, nilai = "1".
+# dnsdist mencocokkan suffix (a.b.contoh.com -> b.contoh.com -> contoh.com),
+# jadi satu kunci sudah mencakup domain dan semua subdomainnya.
+
+# install_cdb LABEL NAMA NORM MIN FAILED_FLAG
+install_cdb() {
+    local label="$1" name="$2" norm="$3" min="$4" failed_flag="$5"
+    local final="${CDB_DIR}/${name}.cdb" stage="${CDB_DIR}/.${name}.cdb.new" n recs sample
+    n="$(count "${norm}")"
+
+    if [[ -s "${final}" ]]; then
+        if [[ -f "${failed_flag}" ]]; then
+            log WARN "${label}: ada sumber yang gagal diunduh, file lama dipertahankan."
+            STATUS=2; return 0
+        fi
+        if [[ "${n}" -lt "${min}" ]]; then
+            log WARN "${label}: hanya ${n} entri (< ${min}), file lama dipertahankan."
+            STATUS=2; return 0
+        fi
+    elif [[ -f "${failed_flag}" || "${n}" -lt "${min}" ]]; then
+        log WARN "${label}: belum ada file lama, dipasang walau tidak lengkap (${n} entri)."
+        STATUS=2
+    fi
+
+    rm -f -- "${stage}"
+    if ! gawk 'NF { print $1 " 1" }' "${norm}" | cdb -c -m -t "${stage}.tmp" "${stage}" 2>>"${TMP}/cdb.err"; then
+        log ERROR "${label}: gagal membangun CDB, file lama dipertahankan."
+        rm -f -- "${stage}" "${stage}.tmp"
+        STATUS=2; return 0
+    fi
+    recs="$(cdb -s "${stage}" | gawk -F: '/^number of records/ { gsub(/ /, "", $2); print $2 }')"
+    sample="$(gawk 'NF { v = $1 } END { print v }' "${norm}")"
+    if [[ "${recs}" != "${n}" ]] || { [[ -n "${sample}" ]] && ! cdb -q "${stage}" "${sample}" >/dev/null; }; then
+        log ERROR "${label}: validasi CDB gagal (record ${recs:-?} vs ${n}), file lama dipertahankan."
+        rm -f -- "${stage}"
+        STATUS=2; return 0
+    fi
+    chmod 0644 "${stage}"
+    mv -f -- "${stage}" "${final}"
+    log INFO "${label}: ${n} domain terpasang -> ${final}"
+    CHANGED=1
+}
+
+# resolve_ips NAMA -> daftar IPv4 lalu IPv6 (terurut), satu per baris
+resolve_ips() {
+    local name="$1" t server out ips
+    # Coba Recursor lokal dulu, lalu resolver sistem.
+    for server in "@${TARGET_RESOLVER}" ""; do
+        out=""
+        for t in A AAAA; do
+            # shellcheck disable=SC2086  # server sengaja dipecah ("@IP -p PORT")
+            out+="$(dig ${server} "${name}" "${t}" +short +time=3 +tries=2 2>/dev/null || true)"$'\n'
+        done
+        ips="$(gawk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print "4 " $0; next }
+                     /^[0-9a-fA-F:]+:[0-9a-fA-F:.]*$/ { print "6 " $0 }' <<<"${out}" \
+            | sort -u | gawk '{ print $2 }')"
+        if [[ -n "${ips}" ]]; then
+            printf '%s\n' "${ips}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+lua_list() {
+    gawk 'BEGIN { printf "{" } NF { printf "%s\"%s\"", (n++ ? ", " : ""), $1 } END { printf "}" }'
+}
+
+# Tulis IP target (Laman Labuh & SafeSearch) untuk dnsdist. Jawaban A/AAAA
+# langsung berisi IP; tipe lain dijawab CNAME seperti perilaku RPZ.
+write_targets() {
+    local block_ips ss_ips stage="${TMP}/targets.lua"
+    block_ips="$(resolve_ips "${BLOCK_TARGET}")"
+    ss_ips=""
+    [[ "${ENABLE_SAFESEARCH}" == "1" ]] && ss_ips="$(resolve_ips "${SAFESEARCH_TARGET}")"
+
+    if [[ -z "${block_ips}" && -s "${DNSDIST_TARGETS}" ]]; then
+        log WARN "Gagal me-resolve ${BLOCK_TARGET}, file target lama dipertahankan."
+        STATUS=2; return 0
+    fi
+    [[ -z "${block_ips}" ]] && log WARN "Gagal me-resolve ${BLOCK_TARGET}; domain diblokir dijawab CNAME saja."
+    {
+        printf -- '-- Dibuat oleh rpz-trustpositif-update. Jangan diedit manual.\n'
+        printf 'TP_TTL = %s\n' "${RECORD_TTL}"
+        printf 'TP_BLOCK_CNAME = "%s"\n' "${BLOCK_TARGET}"
+        printf 'TP_BLOCK_IPS = %s\n' "$(lua_list <<<"${block_ips}")"
+        printf 'TP_SAFESEARCH_CNAME = "%s"\n' "${SAFESEARCH_TARGET}"
+        printf 'TP_SAFESEARCH_IPS = %s\n' "$(lua_list <<<"${ss_ips}")"
+    } > "${stage}"
+
+    mkdir -p -- "$(dirname -- "${DNSDIST_TARGETS}")"
+    if [[ -f "${DNSDIST_TARGETS}" ]] && cmp -s "${stage}" "${DNSDIST_TARGETS}"; then
+        return 0
+    fi
+    install -m 0644 -- "${stage}" "${DNSDIST_TARGETS}.new"
+    mv -f -- "${DNSDIST_TARGETS}.new" "${DNSDIST_TARGETS}"
+    log INFO "IP target diperbarui: blokir=$(gawk 'NF' <<<"${block_ips}" | wc -l | tr -d ' ') safesearch=$(gawk 'NF' <<<"${ss_ips}" | wc -l | tr -d ' ')"
+    TARGETS_CHANGED=1
+}
+
+if [[ "${MODE}" == "dnsdist" ]]; then
+    CHANGED=0
+    TARGETS_CHANGED=0
+    log INFO "Membangun & memvalidasi file CDB..."
+    install_cdb "Whitelist" whitelist "${TMP}/whitelist.norm" 0 "${TMP}/whitelist.failed"
+    if [[ "${ENABLE_SAFESEARCH}" == "1" ]]; then
+        # SafeSearch hanya untuk google.<tld> dan www.google.<tld> (cocok persis),
+        # supaya mail/drive/maps.google.* tidak ikut dialihkan.
+        gawk 'NF { print $1; print "www." $1 }' "${TMP}/safesearch.norm" | sort -u > "${TMP}/safesearch.keys"
+        [[ -f "${TMP}/safesearch.failed" ]] && : > "${TMP}/safesearch.keys.failed"
+        install_cdb "SafeSearch" safesearch "${TMP}/safesearch.keys" "$(( MIN_SAFESEARCH_ENTRIES * 2 ))" "${TMP}/safesearch.keys.failed"
+    fi
+    install_cdb "TrustPositif" trustpositif "${TMP}/block.norm" "${MIN_BLOCK_ENTRIES}" "${TMP}/block.failed"
+    gawk 'NF { print $1; exit }' "${TMP}/block.norm" > "${CDB_DIR}/sample.txt" || true
+    write_targets
+
+    if [[ "${TARGETS_CHANGED}" -eq 1 && "${DO_RELOAD}" -eq 1 ]] && systemctl is-active --quiet dnsdist 2>/dev/null; then
+        log INFO "IP target berubah, restart dnsdist (hitungan detik)..."
+        systemctl restart dnsdist || { log ERROR "Restart dnsdist gagal. Cek: journalctl -u dnsdist"; exit 1; }
+    fi
+    if [[ "${STATUS}" -eq 0 ]]; then
+        log INFO "Selesai: semua file diperbarui (dnsdist membuka ulang otomatis)."
+    else
+        log WARN "Selesai dengan peringatan: sebagian file dipertahankan (lihat log di atas)."
+    fi
+    exit "${STATUS}"
+fi
 
 CHANGED=0
 log INFO "Membangun & memvalidasi zona RPZ..."

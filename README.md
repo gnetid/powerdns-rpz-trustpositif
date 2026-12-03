@@ -1,6 +1,13 @@
 # PowerDNS RPZ TrustPositif
 
-DNS resolver untuk ISP di Indonesia berbasis **PowerDNS Recursor** dengan filter **TrustPositif KOMDIGI** lewat RPZ (Response Policy Zone), plus whitelist dan Google SafeSearch. Satu perintah install, update otomatis tiap 12 jam.
+DNS resolver untuk ISP di Indonesia berbasis **PowerDNS Recursor** dengan filter **TrustPositif KOMDIGI**, plus whitelist dan Google SafeSearch. Satu perintah install, update otomatis tiap 12 jam.
+
+Ada dua mode:
+
+- **`rpz`** (default): filter lewat RPZ (Response Policy Zone) di PowerDNS Recursor.
+- **`dnsdist`**: filter di dnsdist, daftar dibaca dari file CDB di disk. RAM ±90 MB, bukan ±13 GB. Lihat [Mode dnsdist](#mode-dnsdist-hemat-ram).
+
+Mode `rpz`:
 
 ```
 Pelanggan ──► PowerDNS Recursor :53
@@ -23,10 +30,42 @@ Uji banding pada mesin yang sama (12 core, 24 GB RAM) dengan daftar TrustPositif
 
 Updater di repo ini juga membuang subdomain yang induknya sudah ada di daftar (sudah tertutup `*.induk`): 10,5 juta → 7,8 juta domain (±15,5 juta record), tanpa mengurangi cakupan blokir. Hasilnya PowerDNS hanya memakai **±4,6 GB RAM** setelah start.
 
+## Mode dnsdist (hemat RAM)
+
+```
+Pelanggan ──► dnsdist :53
+                 │  dicek berurutan dari file CDB, yang pertama cocok menang
+                 ├─ 1. whitelist     → diteruskan tanpa filter
+                 ├─ 2. safesearch    → IP forcesafesearch.google.com
+                 ├─ 3. trustpositif  → IP lamanlabuh.resolver.net.id
+                 └─ sisanya ──► PowerDNS Recursor 127.0.0.1:5300 (tanpa RPZ)
+```
+
+RPZ dimuat utuh ke RAM sebagai zona DNS, dan saat reload zona baru dibangun dulu di samping zona lama. File CDB dibaca langsung dari disk (mmap): yang masuk RAM hanya bagian yang sering ditanya, dan kernel bisa melepasnya kapan saja. Saat update, file baru cukup ditukar; dnsdist membuka ulang sendiri dalam ≤30 detik tanpa restart.
+
+Hasil ukur dengan daftar yang sama (±7,9 juta domain setelah dedup):
+
+| | Mode rpz (PowerDNS Recursor 5.4) | Mode dnsdist (dnsdist 2.0 + CDB) |
+|---|---|---|
+| RAM proses DNS setelah berjalan | ±13,3 GB (setelah beberapa kali reload) | **±90 MB** (dnsdist 57 MB + recursor 30 MB) |
+| Puncak RAM saat update | ±13,5 GB | **±2 GB** (seluruh sistem, terutama `sort` di updater) |
+| Waktu start sampai menjawab | ±1 menit | **±1,5 detik** |
+| Query gagal selama update | 0 (reload tanpa restart) | **0** (5.195 query diuji) |
+| Ukuran daftar di disk | 943 MB (`.rpz`) | 328 MB (`.cdb`) |
+
+Perbedaan jawaban blokir: mode rpz menjawab CNAME `lamanlabuh.resolver.net.id.` lalu IP-nya; mode dnsdist langsung menjawab IP Laman Labuh untuk A/AAAA (IP di-resolve ulang tiap update), dan CNAME untuk tipe lain (MX, TXT, dll.). SafeSearch di mode dnsdist hanya berlaku untuk `google.<tld>` dan `www.google.<tld>`, jadi `mail.`, `drive.`, dan `maps.google.*` tidak ikut dialihkan.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gnetid/powerdns-rpz-trustpositif/main/install.sh | bash -s -- --mode dnsdist
+```
+
+Pindah mode cukup dengan menjalankan ulang installer memakai `--mode rpz` atau `--mode dnsdist`.
+
 ## Kebutuhan
 
 - Debian 12/13 atau Ubuntu 22.04/24.04 (VM, LXC, atau bare metal)
-- RAM **minimal 16 GB** (disarankan 24 GB), 4+ core, disk 10 GB kosong
+- Mode rpz: RAM **minimal 16 GB** (disarankan 24 GB), 4+ core, disk 10 GB kosong
+- Mode dnsdist: RAM **minimal 2 GB** (disarankan 4 GB), 2+ core, disk 5 GB kosong
 - Akses keluar ke internet (port 53 UDP/TCP untuk resolusi, HTTPS untuk unduh daftar)
 - Port 53 tidak dipakai layanan lain (BIND, Unbound, dnsmasq, PowerDNS Authoritative)
 
@@ -61,6 +100,7 @@ Proses pertama kali memakan waktu ±5–10 menit, tergantung koneksi.
 
 | Opsi | Default | Keterangan |
 |---|---|---|
+| `--mode rpz\|dnsdist` | `rpz` | Mode filter, lihat di atas |
 | `--allow CIDR,...` | privat + CGNAT | Jaringan yang boleh memakai DNS. **Tambahkan prefix IP publik pelanggan.** |
 | `--listen ADDR,...` | `0.0.0.0,::` | Alamat listen |
 | `--threads N` | jumlah CPU (2–16) | Worker thread |
@@ -68,6 +108,7 @@ Proses pertama kali memakan waktu ±5–10 menit, tergantung koneksi.
 | `--dashboard-allow CIDR,...` | privat | Jaringan yang boleh membuka dashboard |
 | `--no-dashboard` | | Matikan dashboard |
 | `--pdns-series NN` | `54` | Seri PowerDNS Recursor (`54` = 5.4.x) |
+| `--dnsdist-series NN` | `20` | Seri dnsdist untuk mode dnsdist (`20` = 2.0.x) |
 | `--force` | | Abaikan pemeriksaan RAM |
 
 Contoh, menambahkan prefix publik pelanggan:
@@ -78,7 +119,7 @@ bash install.sh --allow 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,20
 
 Opsi tersimpan di `/etc/rpz-trustpositif/install.conf`. Menjalankan ulang `install.sh` tanpa opsi memakai nilai terakhir.
 
-> ⚠️ Menjalankan ulang installer me-restart PowerDNS: DNS tidak menjawab ±1 menit. Lakukan di jam sepi, atau bergantian bila punya dua node.
+> ⚠️ Mode rpz: menjalankan ulang installer me-restart PowerDNS, DNS tidak menjawab ±1 menit. Lakukan di jam sepi, atau bergantian bila punya dua node. Di mode dnsdist jeda restart hanya ±2 detik.
 
 ## Pengujian
 
@@ -87,7 +128,7 @@ Dari komputer klien, hasil yang diharapkan:
 ```bash
 dig @IP-SERVER pornhub.com +short
 ```
-→ `lamanlabuh.resolver.net.id.` diikuti IP halaman blokir.
+→ `lamanlabuh.resolver.net.id.` diikuti IP halaman blokir (mode dnsdist: langsung IP halaman blokir).
 
 ```bash
 dig @IP-SERVER detik.com +short
@@ -97,9 +138,11 @@ dig @IP-SERVER detik.com +short
 ```bash
 dig @IP-SERVER google.com +short
 ```
-→ `forcesafesearch.google.com.` (SafeSearch aktif).
+→ `forcesafesearch.google.com.` (SafeSearch aktif; mode dnsdist: `216.239.38.120`).
 
 Windows: `nslookup pornhub.com IP-SERVER`.
+
+> Hasil tidak berubah sama sekali? Cek apakah router membelokkan semua DNS: `dig @1.2.3.4 detik.com`. Jika itu dijawab, query Anda tidak pernah sampai ke server ini. Uji dari jaringan lain, atau langsung di server (`dig @127.0.0.1 ...`).
 
 ### Di browser
 
@@ -124,6 +167,9 @@ Windows: `nslookup pornhub.com IP-SERVER`.
 | Metrik Prometheus | `http://IP-SERVER:8082/metrics` |
 | Statistik CLI | `rec_control get-all`, `rec_control top-remotes`, `rec_control top-queries` |
 | Hapus cache satu domain | `rec_control wipe-cache contoh.com$` |
+| Mode dnsdist: file CDB | `/var/lib/rpz-trustpositif/*.cdb` |
+| Mode dnsdist: konsol & statistik | `dnsdist -c`, lalu `showServers()`, `topQueries(20)`, `dumpStats()` |
+| Mode dnsdist: hapus cache satu domain | `dnsdist -c -e 'getPool(""):getCache():expungeByName(newDNSName("contoh.com"), DNSQType.ANY, true)'` |
 
 **Whitelist / blacklist lokal**: satu domain per baris (berlaku untuk semua subdomainnya), lalu jalankan `rpz-trustpositif-update`. File ini tidak tertimpa oleh update maupun installer.
 
@@ -131,7 +177,8 @@ Windows: `nslookup pornhub.com IP-SERVER`.
 
 - **Semua sumber harus berhasil diunduh.** Jika ada yang gagal (mis. server KOMDIGI down), zona lama dipertahankan. Zona tidak pernah diganti dengan daftar kosong atau sebagian.
 - Zona hanya diganti bila jumlah domain ≥ `MIN_BLOCK_ENTRIES` (default 100.000).
-- Setiap zona divalidasi dengan `named-checkzone` sebelum dipasang, lalu dipasang secara atomik.
+- Setiap zona divalidasi dengan `named-checkzone` (mode dnsdist: jumlah record & uji baca CDB) sebelum dipasang, lalu dipasang secara atomik.
+- Entri whitelist berupa akhiran registri (`co.id`, `net.id`, `ac.id`, dst., lihat `WHITELIST_IGNORE`) diabaikan. Whitelist berlaku untuk semua subdomain, jadi `co.id` di whitelist sumber akan meloloskan semua domain `.co.id`, termasuk ±7.500 domain `.co.id` di daftar TrustPositif.
 - PowerDNS di-reload tanpa restart (`rec_control reload-lua-config`), sehingga DNS tetap melayani selama update.
 - Exit code: `0` semua zona diperbarui, `2` sebagian zona dipertahankan, `1` error.
 - Updater **tidak** menjalankan `apt upgrade` atau mengubah sistem di luar zona RPZ.
@@ -140,7 +187,7 @@ Windows: `nslookup pornhub.com IP-SERVER`.
 
 - **Minimal dua node** (DNS primer & sekunder). Pasang installer ini di kedua node. Jika satu mati, pelanggan tetap bisa browsing.
 - **Jangan** isi DNS sekunder pelanggan dengan 8.8.8.8 / 1.1.1.1, karena filter jadi bisa terlewati.
-- Untuk skala besar, letakkan **dnsdist** di depan (load balancing, rate limit per pelanggan, failover) dengan VIP via keepalived.
+- Untuk skala besar, pakai mode dnsdist atau letakkan **dnsdist** terpisah di depan (load balancing, rate limit per pelanggan, failover) dengan VIP via keepalived.
 - Batasi `--allow` hanya ke prefix pelanggan, jangan jadi open resolver.
 - Opsional: redirect port 53 di router ke resolver ini agar pelanggan tidak memakai DNS lain.
 
@@ -171,6 +218,10 @@ rm -f /etc/cron.d/rpz-trustpositif /etc/logrotate.d/rpz-trustpositif /usr/local/
 rm -rf /etc/systemd/system/pdns-recursor.service.d/rpz-trustpositif.conf /etc/powerdns/rpz /etc/rpz-trustpositif
 apt-get purge -y pdns-recursor
 rm -f /etc/apt/sources.list.d/pdns-rec.sources /etc/apt/preferences.d/pdns-rec /etc/apt/keyrings/powerdns-rec.asc
+# mode dnsdist:
+apt-get purge -y dnsdist tinycdb
+rm -rf /var/lib/rpz-trustpositif /etc/dnsdist /etc/systemd/system/dnsdist.service.d
+rm -f /etc/apt/sources.list.d/dnsdist.sources /etc/apt/preferences.d/dnsdist
 systemctl daemon-reload
 ```
 
